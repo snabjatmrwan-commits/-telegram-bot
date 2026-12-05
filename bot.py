@@ -12,7 +12,7 @@ import urllib3
 urllib3.disable_warnings()
 
 # ضع التوكن هنا إذا كنت لا تستخدم متغير BOT_TOKEN في Railway
-DEFAULT_BOT_TOKEN = "9002746579:AAFy3HDjnaj-7v9uaQeEYkRj-w7GhmzzURw"
+DEFAULT_BOT_TOKEN = ""
 
 BOT_TOKEN = (os.getenv("BOT_TOKEN") or DEFAULT_BOT_TOKEN).strip()
 if not BOT_TOKEN or BOT_TOKEN == "ضع_التوكن_هنا_بين_علامتي_التنصيص":
