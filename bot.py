@@ -34,7 +34,6 @@ os.makedirs(TEMP_DIR, exist_ok=True)
 
 bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML", threaded=True)
 
-# تخزين الفحص النشط لكل chat_id: {"scan_id": int, "cancel_event": Event, "thread": Thread}
 ACTIVE_SCANS = {}
 ACTIVE_SCANS_LOCK = threading.Lock()
 SCAN_SEQ = 0
@@ -395,6 +394,18 @@ def delete_message_safe(chat_id: int, message_id) -> None:
         pass
 
 
+def send_summary_safe(chat_id: int, text: str) -> None:
+    try:
+        bot.send_message(chat_id, text)
+    except Exception as e:
+        log_msg("SUMMARY_HTML_EXC", str(chat_id), str(e))
+        try:
+            plain = re.sub(r"<[^>]+>", "", text)
+            bot.send_message(chat_id, plain, parse_mode=None)
+        except Exception as e2:
+            log_msg("SUMMARY_PLAIN_EXC", str(chat_id), str(e2))
+
+
 def run_scan_job(chat_id: int, scan_id: int, combos, cancel_event: threading.Event, reply_to_msg_id=None):
     total = len(combos)
     lock = threading.Lock()
@@ -418,8 +429,8 @@ def run_scan_job(chat_id: int, scan_id: int, combos, cancel_event: threading.Eve
                     status_holder["status_msg_id"] = getattr(s_msg, "message_id", None)
                 else:
                     delete_message_safe(chat_id, getattr(s_msg, "message_id", None))
-        except Exception:
-            pass
+        except Exception as e:
+            log_msg("INIT_MSG_EXC", f"{chat_id}#{scan_id}", str(e))
 
         if total > 15 and not done_event.is_set() and is_current_scan(chat_id, scan_id, cancel_event):
             try:
@@ -431,8 +442,8 @@ def run_scan_job(chat_id: int, scan_id: int, combos, cancel_event: threading.Eve
                     status_holder["progress_msg_id"] = getattr(p_msg, "message_id", None)
                 else:
                     delete_message_safe(chat_id, getattr(p_msg, "message_id", None))
-            except Exception:
-                pass
+            except Exception as e:
+                log_msg("PROG_MSG_EXC", f"{chat_id}#{scan_id}", str(e))
 
     notice_thread = threading.Thread(target=send_initial_notices, daemon=True)
     notice_thread.start()
@@ -512,19 +523,20 @@ def run_scan_job(chat_id: int, scan_id: int, combos, cancel_event: threading.Eve
                 break
             try:
                 fut.result()
-            except Exception:
-                pass
+            except Exception as e:
+                log_msg("FUT_EXC", f"{chat_id}#{scan_id}", str(e))
+    except Exception as e:
+        log_msg("SCAN_LOOP_EXC", f"{chat_id}#{scan_id}", str(e))
     finally:
         done_event.set()
-        cancel_event.set()
         try:
             executor.shutdown(wait=False, cancel_futures=True)
         except TypeError:
             executor.shutdown(wait=False)
 
-        notice_thread.join(timeout=1.5)
+        notice_thread.join(timeout=1.0)
         if updater_thread is not None:
-            updater_thread.join(timeout=1.5)
+            updater_thread.join(timeout=1.0)
 
         delete_message_safe(chat_id, status_holder["progress_msg_id"])
         delete_message_safe(chat_id, status_holder["status_msg_id"])
@@ -534,7 +546,7 @@ def run_scan_job(chat_id: int, scan_id: int, combos, cancel_event: threading.Eve
             if current and current.get("scan_id") == scan_id:
                 ACTIVE_SCANS.pop(chat_id, None)
 
-    if cancel_event.is_set():
+    if cancel_event.is_set() or not is_current_scan(chat_id, scan_id, cancel_event):
         log_msg("SCAN_CANCELLED", f"{chat_id}#{scan_id}", f"Stopped at {stats['checked']}/{total}")
         return
 
@@ -553,7 +565,7 @@ def run_scan_job(chat_id: int, scan_id: int, combos, cancel_event: threading.Eve
         f"━━━━━━━━━━━━━━━━━━━\n"
         f"💎 Xbox vip0 | 👤 SALH"
     )
-    bot.send_message(chat_id, summary)
+    send_summary_safe(chat_id, summary)
 
     send_temp_document(
         chat_id,
@@ -615,10 +627,6 @@ def handle_document(message):
             old_entry = ACTIVE_SCANS.get(message.chat.id)
             if old_entry and old_entry.get("cancel_event"):
                 old_entry["cancel_event"].set()
-
-        old_thread = old_entry.get("thread") if old_entry else None
-        if old_thread and old_thread.is_alive() and old_thread is not threading.current_thread():
-            old_thread.join(timeout=1.5)
 
         scan_thread = threading.Thread(
             target=run_scan_job,
