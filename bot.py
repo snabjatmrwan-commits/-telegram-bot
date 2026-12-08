@@ -34,9 +34,10 @@ os.makedirs(TEMP_DIR, exist_ok=True)
 
 bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML", threaded=True)
 
-# تخزين الفحص النشط لكل chat_id: {"cancel_event": Event, "thread": Thread}
+# تخزين الفحص النشط لكل chat_id: {"scan_id": int, "cancel_event": Event, "thread": Thread}
 ACTIVE_SCANS = {}
 ACTIVE_SCANS_LOCK = threading.Lock()
+SCAN_SEQ = 0
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -66,6 +67,14 @@ def is_authorized(chat_id: int) -> bool:
     if ALLOWED_CHAT_ID is None:
         return True
     return chat_id == ALLOWED_CHAT_ID
+
+
+def is_current_scan(chat_id: int, scan_id: int, cancel_event: threading.Event) -> bool:
+    if cancel_event.is_set():
+        return False
+    with ACTIVE_SCANS_LOCK:
+        entry = ACTIVE_SCANS.get(chat_id)
+        return bool(entry and entry.get("scan_id") == scan_id and entry.get("cancel_event") is cancel_event)
 
 
 def safe_get(data, path, default=None):
@@ -356,13 +365,15 @@ def check_single_account(username: str, password: str, cancel_event: threading.E
         session.close()
 
 
-def send_temp_document(chat_id: int, filename: str, lines, caption: str) -> None:
-    if not lines:
+def send_temp_document(chat_id: int, scan_id: int, cancel_event: threading.Event, filename: str, lines, caption: str) -> None:
+    if not lines or not is_current_scan(chat_id, scan_id, cancel_event):
         return
     out_path = os.path.join(TEMP_DIR, filename)
     try:
         with open(out_path, "w", encoding="utf-8") as f:
             f.write("\n".join(lines) + "\n")
+        if not is_current_scan(chat_id, scan_id, cancel_event):
+            return
         with open(out_path, "rb") as doc:
             bot.send_document(chat_id, doc, caption=caption)
     except Exception as e:
@@ -384,7 +395,7 @@ def delete_message_safe(chat_id: int, message_id) -> None:
         pass
 
 
-def run_scan_job(chat_id: int, combos, cancel_event: threading.Event, reply_to_msg_id=None):
+def run_scan_job(chat_id: int, scan_id: int, combos, cancel_event: threading.Event, reply_to_msg_id=None):
     total = len(combos)
     lock = threading.Lock()
     stats = {"hits": 0, "bad": 0, "two_fa": 0, "errors": 0, "checked": 0}
@@ -397,23 +408,29 @@ def run_scan_job(chat_id: int, combos, cancel_event: threading.Event, reply_to_m
 
     def send_initial_notices():
         try:
-            if not cancel_event.is_set() and reply_to_msg_id is not None:
+            if is_current_scan(chat_id, scan_id, cancel_event) and reply_to_msg_id is not None:
                 s_msg = bot.send_message(
                     chat_id,
                     f"🚀 تم استلام <b>{total}</b> كومبو، جاري الفحص...",
                     reply_to_message_id=reply_to_msg_id,
                 )
-                status_holder["status_msg_id"] = getattr(s_msg, "message_id", None)
+                if is_current_scan(chat_id, scan_id, cancel_event):
+                    status_holder["status_msg_id"] = getattr(s_msg, "message_id", None)
+                else:
+                    delete_message_safe(chat_id, getattr(s_msg, "message_id", None))
         except Exception:
             pass
 
-        if total > 15 and not done_event.is_set() and not cancel_event.is_set():
+        if total > 15 and not done_event.is_set() and is_current_scan(chat_id, scan_id, cancel_event):
             try:
                 p_msg = bot.send_message(
                     chat_id,
                     f"⏳ جاري الفحص: <b>0/{total}</b>\n💎 Hits: 0 | ❌ Bad: 0 | ⚠️ Errors: 0",
                 )
-                status_holder["progress_msg_id"] = getattr(p_msg, "message_id", None)
+                if is_current_scan(chat_id, scan_id, cancel_event):
+                    status_holder["progress_msg_id"] = getattr(p_msg, "message_id", None)
+                else:
+                    delete_message_safe(chat_id, getattr(p_msg, "message_id", None))
             except Exception:
                 pass
 
@@ -422,7 +439,7 @@ def run_scan_job(chat_id: int, combos, cancel_event: threading.Event, reply_to_m
 
     def progress_updater():
         while not done_event.wait(8):
-            if cancel_event.is_set():
+            if not is_current_scan(chat_id, scan_id, cancel_event):
                 break
             p_id = status_holder["progress_msg_id"]
             if p_id is None:
@@ -433,11 +450,12 @@ def run_scan_job(chat_id: int, combos, cancel_event: threading.Event, reply_to_m
                 b_now = stats["bad"]
                 e_now = stats["errors"]
             try:
-                bot.edit_message_text(
-                    f"⏳ جاري الفحص: <b>{c_now}/{total}</b>\n💎 Hits: {h_now} | ❌ Bad: {b_now} | ⚠️ Errors: {e_now}",
-                    chat_id,
-                    p_id,
-                )
+                if is_current_scan(chat_id, scan_id, cancel_event):
+                    bot.edit_message_text(
+                        f"⏳ جاري الفحص: <b>{c_now}/{total}</b>\n💎 Hits: {h_now} | ❌ Bad: {b_now} | ⚠️ Errors: {e_now}",
+                        chat_id,
+                        p_id,
+                    )
             except Exception:
                 pass
 
@@ -447,11 +465,11 @@ def run_scan_job(chat_id: int, combos, cancel_event: threading.Event, reply_to_m
         updater_thread.start()
 
     def worker(combo):
-        if cancel_event.is_set():
+        if not is_current_scan(chat_id, scan_id, cancel_event):
             return
         username, password = combo
         status, info = check_single_account(username, password, cancel_event)
-        if cancel_event.is_set() or status == "CANCELLED":
+        if not is_current_scan(chat_id, scan_id, cancel_event) or status == "CANCELLED":
             return
 
         if status == "HIT":
@@ -461,7 +479,7 @@ def run_scan_job(chat_id: int, combos, cancel_event: threading.Event, reply_to_m
             hit_key = f"{username}:{password}"
 
             with lock:
-                if cancel_event.is_set():
+                if not is_current_scan(chat_id, scan_id, cancel_event):
                     return
                 stats["checked"] += 1
                 if hit_key in seen_hits:
@@ -474,7 +492,7 @@ def run_scan_job(chat_id: int, combos, cancel_event: threading.Event, reply_to_m
                     games_only_lines.append(f"{username}:{password} | {capture_data} | العاب فقط")
         else:
             with lock:
-                if cancel_event.is_set():
+                if not is_current_scan(chat_id, scan_id, cancel_event):
                     return
                 stats["checked"] += 1
                 if status == "2FA":
@@ -488,7 +506,7 @@ def run_scan_job(chat_id: int, combos, cancel_event: threading.Event, reply_to_m
     try:
         futures = [executor.submit(worker, c) for c in combos]
         for fut in as_completed(futures):
-            if cancel_event.is_set():
+            if not is_current_scan(chat_id, scan_id, cancel_event):
                 for pending in futures:
                     pending.cancel()
                 break
@@ -513,10 +531,11 @@ def run_scan_job(chat_id: int, combos, cancel_event: threading.Event, reply_to_m
 
         with ACTIVE_SCANS_LOCK:
             current = ACTIVE_SCANS.get(chat_id)
-            if current and current.get("cancel_event") is cancel_event:
+            if current and current.get("scan_id") == scan_id:
                 ACTIVE_SCANS.pop(chat_id, None)
 
     if cancel_event.is_set():
+        log_msg("SCAN_CANCELLED", f"{chat_id}#{scan_id}", f"Stopped at {stats['checked']}/{total}")
         return
 
     no_hits_line = "\n🚫 تم فحص الملف، لا يوجد صيد" if stats["hits"] == 0 else ""
@@ -538,12 +557,16 @@ def run_scan_job(chat_id: int, combos, cancel_event: threading.Event, reply_to_m
 
     send_temp_document(
         chat_id,
+        scan_id,
+        cancel_event,
         f"gamepass_hits_{chat_id}.txt",
         gamepass_lines,
         "Game Pass",
     )
     send_temp_document(
         chat_id,
+        scan_id,
+        cancel_event,
         f"games_only_hits_{chat_id}.txt",
         games_only_lines,
         "Games Only",
@@ -562,6 +585,7 @@ def cmd_start(message):
 
 @bot.message_handler(content_types=["document"])
 def handle_document(message):
+    global SCAN_SEQ
     if not is_authorized(message.chat.id):
         return
 
@@ -584,24 +608,27 @@ def handle_document(message):
             bot.reply_to(message, "❌ لم أجد أسطر كومبو صالحة بصيغة <code>email:password</code> داخل الملف.")
             return
 
-        old_entry = None
+        new_cancel_event = threading.Event()
         with ACTIVE_SCANS_LOCK:
+            SCAN_SEQ += 1
+            new_scan_id = SCAN_SEQ
             old_entry = ACTIVE_SCANS.get(message.chat.id)
             if old_entry and old_entry.get("cancel_event"):
                 old_entry["cancel_event"].set()
 
-        if old_entry and old_entry.get("thread"):
-            old_entry["thread"].join(timeout=1.5)
+        old_thread = old_entry.get("thread") if old_entry else None
+        if old_thread and old_thread.is_alive() and old_thread is not threading.current_thread():
+            old_thread.join(timeout=1.5)
 
-        new_cancel_event = threading.Event()
         scan_thread = threading.Thread(
             target=run_scan_job,
-            args=(message.chat.id, combos, new_cancel_event, getattr(message, "message_id", None)),
+            args=(message.chat.id, new_scan_id, combos, new_cancel_event, getattr(message, "message_id", None)),
             daemon=True,
         )
 
         with ACTIVE_SCANS_LOCK:
             ACTIVE_SCANS[message.chat.id] = {
+                "scan_id": new_scan_id,
                 "cancel_event": new_cancel_event,
                 "thread": scan_thread,
             }
@@ -612,7 +639,7 @@ def handle_document(message):
             new_cancel_event.set()
             with ACTIVE_SCANS_LOCK:
                 current = ACTIVE_SCANS.get(message.chat.id)
-                if current and current.get("cancel_event") is new_cancel_event:
+                if current and current.get("scan_id") == new_scan_id:
                     ACTIVE_SCANS.pop(message.chat.id, None)
             raise
     except Exception as e:
