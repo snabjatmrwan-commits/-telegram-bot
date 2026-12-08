@@ -582,7 +582,7 @@ def run_scan_job(chat_id: int, scan_id: int, combos, cancel_event: threading.Eve
         f"⚠️ Errors: {stats['errors']}\n"
         f"📊 Total Checks: {stats['checked']}\n"
         f"━━━━━━━━━━━━━━━━━━━\n"
-        f"💎 Xbox vip0 | 👤 SALH"
+        f"ᎪᏞᏚ"
     )
     send_summary_safe(chat_id, summary)
 
